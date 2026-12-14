@@ -148,7 +148,8 @@ async def test_pool_per_user_missing_credential_raises_auth_required() -> None:
     assert ei.value.code == "AUTH_REQUIRED"
     connect = ei.value.detail["connect"]
     assert connect[0]["source_id"] == "mail"
-    assert "/oauth/start/mail?user=alice" in connect[0]["connect_url"]
+    assert "/oauth/start/mail?token=" in connect[0]["connect_url"]
+    assert "user=" not in connect[0]["connect_url"]
 
 
 @pytest.mark.asyncio

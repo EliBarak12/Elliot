@@ -1,12 +1,16 @@
 """HTTP endpoints that drive per-user connect flows (auth boundary 2).
 
 Routes:
-  GET  /oauth/start/{source_id}?user=<id>   begin connect (OAuth redirect or
+  GET  /oauth/start/{source_id}?token=...  begin connect (OAuth redirect or
                                             api-key paste form)
   GET  /oauth/callback/{source_id}          OAuth redirect target; exchanges
                                             the code for a per-user token
   POST /oauth/apikey/{source_id}            store a user-supplied API key
-  GET  /oauth/status?user=<id>              per-source connection status
+  GET  /oauth/status/{source_id}?token=...  connection status for the link's user
+
+``start``, ``apikey`` and ``status`` take the user from a signed connect link
+(``?token=`` / the ``connect`` form field) minted by the runtime for an
+authenticated MCP caller — never from a caller-supplied user id.
 
 These are author-configured, user-facing endpoints — not agent/MCP traffic.
 """
@@ -23,6 +27,12 @@ from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 
 from elliot_core.types import ConnectorConfig, SourceConfig
 
+from .connect_link import (
+    ConnectClaims,
+    ConnectLinkError,
+    UsedLinks,
+    verify_connect_token,
+)
 from .credential_resolver import ExecutorPool
 from .executor import _resolve_secret
 from .oauth_flow import (
@@ -63,6 +73,21 @@ def _page(title: str, body: str) -> str:
     )
 
 
+def _link_error_page(exc: ConnectLinkError) -> HTMLResponse:
+    status = 410 if exc.code == "AUTH_CONNECT_LINK_EXPIRED" else 403
+    return HTMLResponse(
+        _page("Connect link not valid", f"<p>{html.escape(exc.message)}</p>"),
+        status_code=status,
+    )
+
+
+def _not_found(source_id: str) -> JSONResponse:
+    return JSONResponse(
+        status_code=404,
+        content={"error": {"code": "NOT_FOUND", "message": f"No per-user source {source_id!r}"}},
+    )
+
+
 def register_oauth_routes(
     app: FastAPI,
     config: ConnectorConfig,
@@ -70,32 +95,54 @@ def register_oauth_routes(
     vault: CredentialVault,
     pool: ExecutorPool,
 ) -> None:
+    """Mount the per-user connect routes.
+
+    Every route takes the user from a signed connect link (see
+    :mod:`.connect_link`), minted only for an authenticated MCP caller. A
+    ``user`` query/form field is never trusted.
+    """
     slug = getattr(config, "slug", None) or config.name
     sources: dict[str, SourceConfig] = {s.id: s for s in config.sources}
     pending: dict[str, PendingAuth] = {}
+    pending_links: dict[str, ConnectClaims] = {}
+    used = UsedLinks()
+
+    def _per_user_source(source_id: str) -> SourceConfig | None:
+        source = sources.get(source_id)
+        if source is None or source.auth is None or source.auth.scope != "per_user":
+            return None
+        return source
+
+    def _verify(token: str, source_id: str) -> ConnectClaims:
+        claims = verify_connect_token(token, connector=slug, source_id=source_id)
+        if used.is_used(claims):
+            raise ConnectLinkError(
+                "AUTH_CONNECT_LINK_USED",
+                "This connect link was already used. Run the tool again from your "
+                "agent to get a fresh link.",
+            )
+        return claims
 
     def _sweep() -> None:
         now = time.time()
         for state in [s for s, p in pending.items() if now - p.created_at > _PENDING_TTL_S]:
             pending.pop(state, None)
+            pending_links.pop(state, None)
 
     @app.get("/oauth/start/{source_id}")
-    async def oauth_start(source_id: str, request: Request, user: str = "") -> Any:
-        source = sources.get(source_id)
-        if source is None or source.auth is None or source.auth.scope != "per_user":
-            return JSONResponse(
-                status_code=404,
-                content={
-                    "error": {"code": "NOT_FOUND", "message": f"No per-user source {source_id!r}"}
-                },
-            )
-        if not user:
-            return HTMLResponse(
-                _page("Identify yourself", "<p>Missing <code>?user=</code> identifier.</p>"),
-                status_code=400,
-            )
+    async def oauth_start(source_id: str, request: Request, token: str = "") -> Any:
+        source = _per_user_source(source_id)
+        if source is None:
+            return _not_found(source_id)
+        try:
+            claims = _verify(token, source_id)
+        except ConnectLinkError as exc:
+            log.warning("oauth.start_rejected", source_id=source_id, code=exc.code)
+            return _link_error_page(exc)
         auth = source.auth
+        assert auth is not None
         base = _public_base(request)
+        user = claims.user_id
 
         if auth.type == "oauth2":
             assert auth.oauth2 is not None
@@ -103,6 +150,7 @@ def register_oauth_routes(
             verifier, challenge = generate_pkce()
             state = new_state()
             redirect_uri = f"{base}/oauth/callback/{source_id}"
+            _sweep()
             pending[state] = PendingAuth(
                 user_id=user,
                 connector=slug,
@@ -111,7 +159,7 @@ def register_oauth_routes(
                 redirect_uri=redirect_uri,
                 created_at=time.time(),
             )
-            _sweep()
+            pending_links[state] = claims
             url = build_authorize_url(
                 auth.oauth2,
                 client_id=client_id,
@@ -122,16 +170,18 @@ def register_oauth_routes(
             log.info("oauth.start", user_id=user, connector=slug, source_id=source_id)
             return RedirectResponse(url, status_code=302)
 
-        # api_key / bearer / basic: render a paste form.
+        # api_key / bearer / basic: render a paste form. The signed link rides
+        # along as the form's only identity; the user id is shown, not submitted.
         action = f"{base}/oauth/apikey/{source_id}"
         body = (
             f"<p>Paste your <b>{html.escape(source.name)}</b> token to connect it for "
             f"user <code>{html.escape(user)}</code>.</p>"
-            f"<form method='post' action='{action}'>"
-            f"<input type='hidden' name='user' value='{html.escape(user)}'>"
+            f"<form method='post' action='{html.escape(action)}'>"
+            f"<input type='hidden' name='connect' value='{html.escape(token)}'>"
             "<input name='token' placeholder='paste token' autofocus>"
             "<button class='btn' type='submit'>Connect</button></form>"
         )
+        log.info("oauth.apikey_form", user_id=user, connector=slug, source_id=source_id)
         return HTMLResponse(_page(f"Connect {source.name}", body))
 
     @app.get("/oauth/callback/{source_id}")
@@ -144,10 +194,20 @@ def register_oauth_routes(
                 status_code=400,
             )
         info = pending.pop(state, None)
-        if info is None or info.source_id != source_id:
+        claims = pending_links.pop(state, None)
+        if info is None or claims is None or info.source_id != source_id:
             return HTMLResponse(
                 _page("Invalid request", "<p>Unknown or expired authorization state.</p>"),
                 status_code=400,
+            )
+        if used.is_used(claims):
+            log.warning("oauth.callback_link_reused", source_id=source_id)
+            return _link_error_page(
+                ConnectLinkError(
+                    "AUTH_CONNECT_LINK_USED",
+                    "This connect link was already used. Run the tool again from your "
+                    "agent to get a fresh link.",
+                )
             )
         source = sources.get(source_id)
         assert source is not None and source.auth is not None and source.auth.oauth2 is not None
@@ -174,6 +234,7 @@ def register_oauth_routes(
                 ),
                 status_code=502,
             )
+        used.mark_used(claims)
         vault.put(cred)
         pool.invalidate(info.user_id)
         log.info("oauth.connected", user_id=info.user_id, connector=slug, source_id=source_id)
@@ -187,15 +248,22 @@ def register_oauth_routes(
         )
 
     @app.post("/oauth/apikey/{source_id}")
-    async def oauth_apikey(source_id: str, user: str = Form(...), token: str = Form(...)) -> Any:
-        source = sources.get(source_id)
-        if source is None or source.auth is None or source.auth.scope != "per_user":
-            return JSONResponse(
-                status_code=404,
-                content={
-                    "error": {"code": "NOT_FOUND", "message": f"No per-user source {source_id!r}"}
-                },
+    async def oauth_apikey(source_id: str, connect: str = Form(""), token: str = Form(...)) -> Any:
+        source = _per_user_source(source_id)
+        if source is None:
+            return _not_found(source_id)
+        try:
+            claims = _verify(connect, source_id)
+        except ConnectLinkError as exc:
+            log.warning("oauth.apikey_rejected", source_id=source_id, code=exc.code)
+            return _link_error_page(exc)
+        if not token.strip():
+            return HTMLResponse(
+                _page("Missing token", "<p>Paste a token before connecting.</p>"),
+                status_code=400,
             )
+        user = claims.user_id
+        used.mark_used(claims)
         vault.put(
             StoredCredential(
                 user_id=user,
@@ -206,6 +274,7 @@ def register_oauth_routes(
             )
         )
         pool.invalidate(user)
+        log.info("oauth.apikey_stored", user_id=user, connector=slug, source_id=source_id)
         return HTMLResponse(
             _page(
                 "Connected",
@@ -214,22 +283,29 @@ def register_oauth_routes(
             )
         )
 
-    @app.get("/oauth/status")
-    async def oauth_status(user: str = "") -> Any:
-        out = []
-        for source in config.sources:
-            if source.auth is None or source.auth.scope != "per_user":
-                continue
-            cred = vault.get(user, slug, source.id) if user else None
-            out.append(
-                {
-                    "source_id": source.id,
-                    "source_name": source.name,
-                    "auth_type": source.auth.type,
-                    "connected": cred is not None,
-                }
+    @app.get("/oauth/status/{source_id}")
+    async def oauth_status(source_id: str, token: str = "") -> Any:
+        source = _per_user_source(source_id)
+        if source is None:
+            return _not_found(source_id)
+        assert source.auth is not None
+        try:
+            claims = verify_connect_token(token, connector=slug, source_id=source_id)
+        except ConnectLinkError as exc:
+            return JSONResponse(
+                status_code=403,
+                content={"error": {"code": exc.code, "message": exc.message}},
             )
-        return JSONResponse({"connector": slug, "user": user, "sources": out})
+        cred = vault.get(claims.user_id, slug, source_id)
+        return JSONResponse(
+            {
+                "connector": slug,
+                "source_id": source_id,
+                "source_name": source.name,
+                "auth_type": source.auth.type,
+                "connected": cred is not None,
+            }
+        )
 
 
 __all__ = ["register_oauth_routes"]

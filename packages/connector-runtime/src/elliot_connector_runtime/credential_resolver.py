@@ -17,6 +17,7 @@ import structlog
 from elliot_core.errors import ElliotError
 from elliot_core.types import ConnectorConfig, SourceConfig
 
+from .connect_link import mint_connect_token
 from .executor import ToolExecutor, _resolve_secret
 from .oauth_flow import refresh_access_token
 from .oauth_store import CredentialVault, StoredCredential
@@ -178,7 +179,12 @@ class ExecutorPool:
                     "source_id": source.id,
                     "source_name": source.name,
                     "auth_type": source.auth.type,
-                    "connect_url": f"{base}/oauth/start/{source.id}?user={user_id}",
+                    # Signed + short-lived: the connect routes take the user
+                    # from this link, never from a caller-supplied user id.
+                    "connect_url": (
+                        f"{base}/oauth/start/{source.id}"
+                        f"?token={mint_connect_token(user_id, self._slug, source.id)}"
+                    ),
                 }
             )
         lines = "; ".join(f"{c['source_name']}: open {c['connect_url']}" for c in connect)
